@@ -33,6 +33,15 @@ public static class ArticleHtmlHelper
         return new DateTimeOffset(utc).ToUnixTimeSeconds().ToString();
     }
 
+    public static string NormalizeHtmlSpaces(string? htmlContent)
+    {
+        if (string.IsNullOrEmpty(htmlContent)) return string.Empty;
+
+        return htmlContent
+            .Replace("&nbsp;", " ", StringComparison.OrdinalIgnoreCase)
+            .Replace("\u00a0", " ");
+    }
+
     public static string NormalizeAuthorName(string? authorName, string? fallbackFullName = null)
     {
         string candidate = !string.IsNullOrWhiteSpace(authorName)
@@ -230,15 +239,23 @@ public static class ArticleHtmlHelper
                         }
                     }
                     else if (block is TextBlock textBlock &&
-                             !string.IsNullOrWhiteSpace(textBlock.Content) &&
-                             textBlock.Content.Contains("data:image/", StringComparison.OrdinalIgnoreCase))
+                             !string.IsNullOrWhiteSpace(textBlock.Content))
                     {
-                        var newHtml = ConvertInlineHtmlBase64ImagesToWebp(textBlock.Content, 1000, 78);
-                        if (newHtml != textBlock.Content)
+                        string updatedHtml = textBlock.Content;
+                        if (updatedHtml.Contains("data:image/", StringComparison.OrdinalIgnoreCase))
                         {
-                            textBlock.Content = newHtml;
+                            updatedHtml = ConvertInlineHtmlBase64ImagesToWebp(updatedHtml, 1000, 78);
+                            if (updatedHtml != textBlock.Content)
+                            {
+                                convertedCount++;
+                            }
+                        }
+
+                        string normalizedHtml = NormalizeHtmlSpaces(updatedHtml);
+                        if (normalizedHtml != textBlock.Content)
+                        {
+                            textBlock.Content = normalizedHtml;
                             articleChanged = true;
-                            convertedCount++;
                         }
                     }
                 }

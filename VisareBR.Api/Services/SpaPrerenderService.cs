@@ -13,27 +13,41 @@ using VisareBR.Core.Entities;
 
 namespace VisareBR.Api.Services;
 
+public readonly record struct PrerenderResult(string Html, int StatusCode, bool NoIndex);
+
 public class SpaPrerenderService
 {
     private readonly ApplicationDbContext _context;
     private readonly IMemoryCache _cache;
     private readonly IWebHostEnvironment _env;
+    private readonly ISlugRedirectService? _slugRedirectService;
     private const string BaseUrl = "https://www.visarebr.com.br";
     private const string DefaultLogoUrl = "https://www.visarebr.com.br/logo.png";
 
-    public SpaPrerenderService(ApplicationDbContext context, IMemoryCache cache, IWebHostEnvironment env)
+    public SpaPrerenderService(
+        ApplicationDbContext context,
+        IMemoryCache cache,
+        IWebHostEnvironment env,
+        ISlugRedirectService? slugRedirectService = null)
     {
         _context = context;
         _cache = cache;
         _env = env;
+        _slugRedirectService = slugRedirectService;
     }
 
-    public async Task<string> RenderPageHtmlAsync(string requestPath)
+    public async Task<string> RenderPageHtmlAsync(string requestPath) =>
+        (await RenderPageAsync(requestPath)).Html;
+
+    public async Task<PrerenderResult> RenderPageAsync(string requestPath)
     {
         string template = await GetIndexHtmlTemplateAsync();
         if (string.IsNullOrEmpty(template))
         {
-            return "<!doctype html><html lang=\"pt-BR\"><head><meta charset=\"UTF-8\"><title>VisareBR</title></head><body><div id=\"root\"></div></body></html>";
+            return new PrerenderResult(
+                "<!doctype html><html lang=\"pt-BR\"><head><meta charset=\"UTF-8\"><title>VisareBR</title></head><body><div id=\"root\"></div></body></html>",
+                StatusCodes.Status200OK,
+                false);
         }
 
         string cleanPath = (requestPath ?? "/").Trim();
@@ -45,10 +59,20 @@ public class SpaPrerenderService
         if (articleMatch.Success)
         {
             string slug = articleMatch.Groups[1].Value;
-            return await RenderArticleHtmlAsync(template, slug);
+            return await RenderArticleAsync(template, slug);
         }
 
-        return await RenderStaticRouteHtmlAsync(template, cleanPath);
+        return await RenderStaticRouteAsync(template, cleanPath);
+    }
+
+    public static bool ShouldNoIndexRoute(string cleanPath)
+    {
+        if (string.IsNullOrWhiteSpace(cleanPath)) return false;
+
+        return cleanPath.Equals("/admin", StringComparison.OrdinalIgnoreCase) ||
+               cleanPath.StartsWith("/admin/", StringComparison.OrdinalIgnoreCase) ||
+               cleanPath.Equals("/login", StringComparison.OrdinalIgnoreCase) ||
+               cleanPath.StartsWith("/login/", StringComparison.OrdinalIgnoreCase);
     }
 
     private async Task<string> GetIndexHtmlTemplateAsync()
@@ -72,7 +96,7 @@ public class SpaPrerenderService
         return html;
     }
 
-    private async Task<string> RenderArticleHtmlAsync(string template, string slug)
+    private async Task<PrerenderResult> RenderArticleAsync(string template, string slug)
     {
         long startTimestamp = Stopwatch.GetTimestamp();
         using var activity = VisareBRTelemetry.StartActivity("Prerender.Article");
@@ -84,7 +108,7 @@ public class SpaPrerenderService
             activity?.SetTag("cache.hit", true);
             VisareBRTelemetry.RecordCacheOperation("article_prerender", "hit");
             VisareBRTelemetry.RecordPrerender("article", cacheHit: true, Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds);
-            return cachedHtml;
+            return new PrerenderResult(cachedHtml, StatusCodes.Status200OK, false);
         }
 
         activity?.SetTag("cache.hit", false);
@@ -94,11 +118,24 @@ public class SpaPrerenderService
             .AsNoTracking()
             .Include(a => a.Author)
             .Include(a => a.ContentBlocks)
-            .FirstOrDefaultAsync(a => a.Slug == slug);
+            .FirstOrDefaultAsync(a => a.Slug == slug && a.IsPublished);
 
         if (article == null)
         {
-            return await RenderStaticRouteHtmlAsync(template, "/artigos");
+            activity?.SetTag("http.status_code", 404);
+            VisareBRTelemetry.RecordPrerender("article_not_found", cacheHit: false, Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds);
+            string notFoundHtml = InjectSeoIntoTemplate(
+                template,
+                "Artigo não encontrado | VisareBR",
+                "O artigo solicitado não foi encontrado ou foi movido.",
+                $"{BaseUrl}/artigos/{slug}",
+                "website",
+                $"{BaseUrl}/logo%20fundo%20transparente.png",
+                string.Empty,
+                "<main style=\"max-width:760px;margin:0 auto;padding:48px 16px;font-family:system-ui,sans-serif\"><h1>Artigo não encontrado</h1><p>O conteúdo que você procura não existe ou foi removido.</p><p><a href=\"/artigos\">Ver todos os artigos</a> · <a href=\"/\">Ir para a página inicial</a></p></main>",
+                noIndex: true
+            );
+            return new PrerenderResult(notFoundHtml, StatusCodes.Status404NotFound, true);
         }
 
         article.ContentBlocks = article.ContentBlocks.OrderBy(b => b.Order).ToList();
@@ -209,7 +246,7 @@ public class SpaPrerenderService
                         order = tb.Order,
                         type = "text",
                         content = ArticleHtmlHelper.ProjectInlineBase64ImagesToWebpUrls(
-                            tb.Content,
+                            ArticleHtmlHelper.NormalizeHtmlSpaces(tb.Content),
                             article.Slug,
                             tb.Order,
                             article.Title,
@@ -310,8 +347,9 @@ public class SpaPrerenderService
             if (block is TextBlock textBlock && !string.IsNullOrWhiteSpace(textBlock.Content))
             {
                 // Project any inline Base64 <img> tags inside Rich Text to clean /imagens/artigos/{slug}-texto-{order}-{index}.webp URLs
+                string cleanSpacesHtml = ArticleHtmlHelper.NormalizeHtmlSpaces(textBlock.Content);
                 string projectedHtml = ArticleHtmlHelper.ProjectInlineBase64ImagesToWebpUrls(
-                    textBlock.Content,
+                    cleanSpacesHtml,
                     article.Slug,
                     textBlock.Order,
                     article.Title,
@@ -357,10 +395,10 @@ public class SpaPrerenderService
 
         _cache.Set(cacheKey, finalHtml, TimeSpan.FromHours(1));
         VisareBRTelemetry.RecordPrerender("article", cacheHit: false, Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds);
-        return finalHtml;
+        return new PrerenderResult(finalHtml, StatusCodes.Status200OK, false);
     }
 
-    private async Task<string> RenderStaticRouteHtmlAsync(string template, string path)
+    private async Task<PrerenderResult> RenderStaticRouteAsync(string template, string path)
     {
         long startTimestamp = Stopwatch.GetTimestamp();
         using var activity = VisareBRTelemetry.StartActivity("Prerender.StaticRoute");
@@ -414,12 +452,18 @@ public class SpaPrerenderService
         // Include recent articles links on / and /artigos so crawlers immediately discover all posts
         if (path == "/" || path == "/artigos" || path == "/vistos" || path == "/servicos")
         {
-            var articles = await _context.Articles
+            var rawArticles = await _context.Articles
                 .AsNoTracking()
+                .Where(a => a.IsPublished)
                 .OrderByDescending(a => a.CreatedAt)
                 .Select(a => new { a.Title, a.Slug, a.Summary, a.CreatedAt })
-                .Take(path == "/artigos" ? 100 : 12)
+                .Take(path == "/artigos" ? 120 : 20)
                 .ToListAsync();
+
+            var articles = rawArticles
+                .Where(a => _slugRedirectService?.TryGetTargetSlug(a.Slug, out _) != true)
+                .Take(path == "/artigos" ? 100 : 12)
+                .ToList();
 
             if (articles.Count > 0)
             {
@@ -445,6 +489,7 @@ public class SpaPrerenderService
         bodySb.Append("<li><a href=\"/contato\">Contato</a></li>");
         bodySb.Append("</ul></nav></main>");
 
+        bool noIndex = ShouldNoIndexRoute(path);
         string html = InjectSeoIntoTemplate(
             template,
             routeMeta.Title,
@@ -453,10 +498,11 @@ public class SpaPrerenderService
             "website",
             $"{BaseUrl}/logo%20fundo%20transparente.png",
             jsonLdScript,
-            bodySb.ToString()
+            bodySb.ToString(),
+            noIndex
         );
         VisareBRTelemetry.RecordPrerender("static", cacheHit: false, Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds);
-        return html;
+        return new PrerenderResult(html, StatusCodes.Status200OK, noIndex);
     }
 
     private static (string Title, string H1, string Description) GetRouteMetadata(string path)
@@ -551,7 +597,8 @@ public class SpaPrerenderService
         string ogType,
         string ogImageUrl,
         string jsonLdScripts,
-        string prerenderedRootContent)
+        string prerenderedRootContent,
+        bool noIndex = false)
     {
         string safeTitle = WebUtility.HtmlEncode(title);
         string safeDesc = WebUtility.HtmlEncode(description);
@@ -567,6 +614,10 @@ public class SpaPrerenderService
         );
 
         // Replace meta tags in index.html
+        if (noIndex)
+        {
+            html = ReplaceMetaContent(html, "name", "robots", "noindex, nofollow");
+        }
         html = ReplaceMetaContent(html, "name", "title", safeTitle);
         html = ReplaceMetaContent(html, "name", "description", safeDesc);
         html = ReplaceMetaContent(html, "property", "og:type", ogType);

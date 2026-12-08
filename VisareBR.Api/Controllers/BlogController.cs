@@ -4,6 +4,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Caching.Memory;
 using System.Security.Claims;
 using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using VisareBR.Api.Observability;
 using VisareBR.Api.Services;
@@ -35,6 +36,7 @@ public class BlogController : ControllerBase
         public string? AuthorName { get; set; }
         public bool ShowInVisaDropdown { get; set; }
         public bool ShowInOthersDropdown { get; set; }
+        public bool IsPublished { get; set; } = true;
     }
 
     public BlogController(
@@ -56,17 +58,36 @@ public class BlogController : ControllerBase
         if (!_cache.TryGetValue(cacheKey, out List<Article>? articles))
         {
             VisareBRTelemetry.RecordCacheOperation("articles_list", "miss");
-            articles = await _context.Articles
+            var allArticles = await _context.Articles
                 .AsNoTracking()
+                .Where(a => a.IsPublished)
                 .Include(a => a.Author)
                 .Include(a => a.ContentBlocks)
                 .OrderByDescending(a => a.CreatedAt)
                 .ToListAsync();
 
-            // Order the content blocks manually and project Base64 images to clean .webp URLs
+            var redirectedArticleIds = allArticles
+                .Where(a => _slugRedirectService?.TryGetTargetSlug(a.Slug, out _) == true)
+                .Select(a => a.Id)
+                .ToHashSet();
+
+            articles = allArticles
+                .Where(a => !redirectedArticleIds.Contains(a.Id))
+                .ToList();
+
+            // Order the content blocks manually, strip redirected recommended IDs, and project Base64 images to clean .webp URLs
             foreach (var article in articles)
             {
                 article.ContentBlocks = article.ContentBlocks.OrderBy(b => b.Order).ToList();
+                if (redirectedArticleIds.Count > 0)
+                {
+                    foreach (var recBlock in article.ContentBlocks.OfType<RecommendationBlock>())
+                    {
+                        recBlock.RecommendedArticleIds = recBlock.RecommendedArticleIds
+                            .Where(id => !redirectedArticleIds.Contains(id))
+                            .ToList();
+                    }
+                }
                 ProjectArticleImageUrls(article);
             }
 
@@ -100,7 +121,7 @@ public class BlogController : ControllerBase
                 .AsNoTracking()
                 .Include(a => a.Author)
                 .Include(a => a.ContentBlocks)
-                .FirstOrDefaultAsync(a => a.Slug == slug);
+                .FirstOrDefaultAsync(a => a.Slug == slug && a.IsPublished);
 
             if (article == null) return NotFound();
 
@@ -116,6 +137,125 @@ public class BlogController : ControllerBase
         else
         {
             VisareBRTelemetry.RecordCacheOperation("article_slug", "hit");
+        }
+
+        return Ok(article);
+    }
+
+    [Authorize]
+    [HttpGet("admin")]
+    public async Task<ActionResult<IEnumerable<object>>> GetAdminArticles()
+    {
+        var allArticles = await _context.Articles
+            .AsNoTracking()
+            .Include(a => a.Author)
+            .Include(a => a.ContentBlocks)
+            .OrderByDescending(a => a.CreatedAt)
+            .ToListAsync();
+
+        var result = allArticles.Select(article =>
+        {
+            article.ContentBlocks = article.ContentBlocks.OrderBy(b => b.Order).ToList();
+            bool hasPendingDraft = !string.IsNullOrWhiteSpace(article.DraftJson);
+            ProjectArticleImageUrls(article);
+            return new
+            {
+                article.Id,
+                article.Title,
+                article.Slug,
+                article.Summary,
+                article.ReadTimeMinutes,
+                article.FeaturedImageUrl,
+                article.MetaTitle,
+                article.MetaDescription,
+                article.Tags,
+                article.ContentBlocks,
+                article.CreatedAt,
+                article.UpdatedAt,
+                article.AuthorId,
+                article.Author,
+                article.AuthorName,
+                article.ShowInVisaDropdown,
+                article.ShowInOthersDropdown,
+                article.IsPublished,
+                hasPendingDraft,
+                article.DraftUpdatedAt
+            };
+        });
+
+        return Ok(result);
+    }
+
+    [Authorize]
+    [HttpGet("admin/{id:int}")]
+    public async Task<ActionResult<object>> GetAdminArticleById(int id)
+    {
+        var article = await _context.Articles
+            .AsNoTracking()
+            .Include(a => a.Author)
+            .Include(a => a.ContentBlocks)
+            .FirstOrDefaultAsync(a => a.Id == id);
+
+        if (article == null) return NotFound();
+
+        bool hasPendingDraft = !string.IsNullOrWhiteSpace(article.DraftJson);
+        if (hasPendingDraft)
+        {
+            ApplyPendingDraftOverlay(article);
+            article.ContentBlocks = article.ContentBlocks.OrderBy(b => b.Order).ToList();
+        }
+        else
+        {
+            article.ContentBlocks = article.ContentBlocks.OrderBy(b => b.Order).ToList();
+            ProjectArticleImageUrls(article);
+        }
+
+        return Ok(new
+        {
+            article.Id,
+            article.Title,
+            article.Slug,
+            article.Summary,
+            article.ReadTimeMinutes,
+            article.FeaturedImageUrl,
+            article.MetaTitle,
+            article.MetaDescription,
+            article.Tags,
+            article.ContentBlocks,
+            article.CreatedAt,
+            article.UpdatedAt,
+            article.AuthorId,
+            article.Author,
+            article.AuthorName,
+            article.ShowInVisaDropdown,
+            article.ShowInOthersDropdown,
+            article.IsPublished,
+            hasPendingDraft,
+            article.DraftUpdatedAt
+        });
+    }
+
+    [Authorize]
+    [HttpGet("admin/preview/{slug}")]
+    public async Task<ActionResult<Article>> GetAdminPreviewBySlug(string slug)
+    {
+        var article = await _context.Articles
+            .AsNoTracking()
+            .Include(a => a.Author)
+            .Include(a => a.ContentBlocks)
+            .FirstOrDefaultAsync(a => a.Slug == slug);
+
+        if (article == null) return NotFound();
+
+        if (!string.IsNullOrWhiteSpace(article.DraftJson))
+        {
+            ApplyPendingDraftOverlay(article);
+            article.ContentBlocks = article.ContentBlocks.OrderBy(b => b.Order).ToList();
+        }
+        else
+        {
+            article.ContentBlocks = article.ContentBlocks.OrderBy(b => b.Order).ToList();
+            ProjectArticleImageUrls(article);
         }
 
         return Ok(article);
@@ -141,7 +281,9 @@ public class BlogController : ControllerBase
             }
             else if (block is TextBlock textBlock && !string.IsNullOrEmpty(textBlock.Content))
             {
-                textBlock.Content = ArticleHtmlHelper.ConvertInlineHtmlBase64ImagesToWebp(textBlock.Content, 1000, 78);
+                textBlock.Content = ArticleHtmlHelper.NormalizeHtmlSpaces(
+                    ArticleHtmlHelper.ConvertInlineHtmlBase64ImagesToWebp(textBlock.Content, 1000, 78)
+                );
             }
         }
 
@@ -157,6 +299,7 @@ public class BlogController : ControllerBase
             AuthorName = dto.AuthorName,
             ShowInVisaDropdown = dto.ShowInVisaDropdown,
             ShowInOthersDropdown = dto.ShowInOthersDropdown,
+            IsPublished = dto.IsPublished,
             AuthorId = userId,
             CreatedAt = DateTime.UtcNow,
             Slug = await GetUniqueSlugAsync(dto.Title),
@@ -170,8 +313,16 @@ public class BlogController : ControllerBase
         _context.Articles.Add(article);
         await _context.SaveChangesAsync();
 
-        // Dispatch cache invalidation event
-        await _dispatcher.DispatchAsync(new ArticlePublishedOrUpdatedEvent(article, IsNew: true));
+        if (article.IsPublished)
+        {
+            // Dispatch cache invalidation event
+            await _dispatcher.DispatchAsync(new ArticlePublishedOrUpdatedEvent(article, IsNew: true));
+            VisareBRTelemetry.RecordAdminAction("article_published");
+        }
+        else
+        {
+            VisareBRTelemetry.RecordAdminAction("article_draft_created");
+        }
 
         return CreatedAtAction(nameof(GetArticleBySlug), new { slug = article.Slug }, article);
     }
@@ -202,13 +353,11 @@ public class BlogController : ControllerBase
 
         var existingFeaturedImage = article.FeaturedImageUrl;
 
-        // Remove old blocks first to support replacement
-        _context.ArticleBlocks.RemoveRange(article.ContentBlocks);
-
-        // Process video blocks and preserve existing Base64 images when URL points to /imagens/artigos/
+        // Normalize & restore projected images in dto
         for (int idx = 0; idx < dto.ContentBlocks.Count; idx++)
         {
             var block = dto.ContentBlocks[idx];
+            block.Order = idx;
             if (block is VideoBlock videoBlock)
             {
                 videoBlock.EmbedData = VideoParser.ParseEmbedUrl(videoBlock.SourceUrl);
@@ -219,7 +368,9 @@ public class BlogController : ControllerBase
                     textBlock.Content,
                     existingInlineTextImages
                 );
-                textBlock.Content = ArticleHtmlHelper.ConvertInlineHtmlBase64ImagesToWebp(textBlock.Content, 1000, 78);
+                textBlock.Content = ArticleHtmlHelper.NormalizeHtmlSpaces(
+                    ArticleHtmlHelper.ConvertInlineHtmlBase64ImagesToWebp(textBlock.Content, 1000, 78)
+                );
             }
             else if (block is ImageBlock imageBlock && !string.IsNullOrEmpty(imageBlock.ImageUrl))
             {
@@ -242,6 +393,30 @@ public class BlogController : ControllerBase
             }
         }
 
+        if (!string.IsNullOrEmpty(dto.FeaturedImageUrl) &&
+            dto.FeaturedImageUrl.StartsWith("/imagens/artigos/", StringComparison.OrdinalIgnoreCase) &&
+            !string.IsNullOrEmpty(existingFeaturedImage))
+        {
+            dto.FeaturedImageUrl = ArticleHtmlHelper.ConvertBase64DataUrlToWebpDataUrl(existingFeaturedImage, 1200, 78);
+        }
+        else
+        {
+            dto.FeaturedImageUrl = ArticleHtmlHelper.ConvertBase64DataUrlToWebpDataUrl(dto.FeaturedImageUrl, 1200, 78);
+        }
+
+        // If the article is already published and the user is saving a draft, store changes in DraftJson without altering live content
+        if (article.IsPublished && !dto.IsPublished)
+        {
+            article.DraftJson = JsonSerializer.Serialize(dto);
+            article.DraftUpdatedAt = DateTime.UtcNow;
+            await _context.SaveChangesAsync();
+            VisareBRTelemetry.RecordAdminAction("article_draft_saved");
+            return NoContent();
+        }
+
+        // Remove old blocks first to support replacement
+        _context.ArticleBlocks.RemoveRange(article.ContentBlocks);
+
         // Generate a new slug if the title has changed
         string previousSlug = article.Slug;
         if (article.Title != dto.Title)
@@ -249,25 +424,20 @@ public class BlogController : ControllerBase
             article.Slug = await GetUniqueSlugAsync(dto.Title, article.Id);
         }
 
+        bool wasPublished = article.IsPublished;
         article.Title = dto.Title;
         article.Summary = dto.Summary;
         article.ReadTimeMinutes = dto.ReadTimeMinutes;
-        if (!string.IsNullOrEmpty(dto.FeaturedImageUrl) &&
-            dto.FeaturedImageUrl.StartsWith("/imagens/artigos/", StringComparison.OrdinalIgnoreCase) &&
-            !string.IsNullOrEmpty(existingFeaturedImage))
-        {
-            article.FeaturedImageUrl = ArticleHtmlHelper.ConvertBase64DataUrlToWebpDataUrl(existingFeaturedImage, 1200, 78);
-        }
-        else
-        {
-            article.FeaturedImageUrl = ArticleHtmlHelper.ConvertBase64DataUrlToWebpDataUrl(dto.FeaturedImageUrl, 1200, 78);
-        }
+        article.FeaturedImageUrl = dto.FeaturedImageUrl;
         article.MetaTitle = dto.MetaTitle;
         article.MetaDescription = dto.MetaDescription;
         article.Tags = dto.Tags;
         article.AuthorName = dto.AuthorName;
         article.ShowInVisaDropdown = dto.ShowInVisaDropdown;
         article.ShowInOthersDropdown = dto.ShowInOthersDropdown;
+        article.IsPublished = dto.IsPublished;
+        article.DraftJson = null;
+        article.DraftUpdatedAt = null;
         article.UpdatedAt = DateTime.UtcNow;
 
         article.ContentBlocks = dto.ContentBlocks.Select((b, idx) =>
@@ -282,7 +452,8 @@ public class BlogController : ControllerBase
 
         // If the slug changed, register a permanent 301 redirect and invalidate the old slug cache too
         string? changedFromSlug = null;
-        if (!string.IsNullOrWhiteSpace(previousSlug) &&
+        if (article.IsPublished &&
+            !string.IsNullOrWhiteSpace(previousSlug) &&
             !previousSlug.Equals(article.Slug, StringComparison.OrdinalIgnoreCase))
         {
             changedFromSlug = previousSlug;
@@ -292,9 +463,13 @@ public class BlogController : ControllerBase
             }
         }
 
-        // Dispatch cache invalidation event for the current article (and previous slug if changed)
-        await _dispatcher.DispatchAsync(new ArticlePublishedOrUpdatedEvent(article, IsNew: false, PreviousSlug: changedFromSlug));
+        if (article.IsPublished || wasPublished)
+        {
+            // Dispatch cache invalidation event for the current article (and previous slug if changed)
+            await _dispatcher.DispatchAsync(new ArticlePublishedOrUpdatedEvent(article, IsNew: false, PreviousSlug: changedFromSlug));
+        }
 
+        VisareBRTelemetry.RecordAdminAction(article.IsPublished ? "article_published" : "article_draft_saved");
         return NoContent();
     }
 
@@ -402,6 +577,33 @@ public class BlogController : ControllerBase
                     versionParam
                 );
             }
+        }
+    }
+
+    private static void ApplyPendingDraftOverlay(Article article)
+    {
+        if (string.IsNullOrWhiteSpace(article.DraftJson)) return;
+
+        try
+        {
+            var draft = JsonSerializer.Deserialize<ArticleCreateDto>(article.DraftJson);
+            if (draft == null) return;
+
+            article.Title = draft.Title;
+            article.Summary = draft.Summary;
+            article.ReadTimeMinutes = draft.ReadTimeMinutes;
+            article.FeaturedImageUrl = draft.FeaturedImageUrl;
+            article.MetaTitle = draft.MetaTitle;
+            article.MetaDescription = draft.MetaDescription;
+            article.Tags = draft.Tags ?? new List<string>();
+            article.AuthorName = draft.AuthorName;
+            article.ShowInVisaDropdown = draft.ShowInVisaDropdown;
+            article.ShowInOthersDropdown = draft.ShowInOthersDropdown;
+            article.ContentBlocks = draft.ContentBlocks ?? new List<ArticleBlock>();
+        }
+        catch
+        {
+            // Ignore malformed draft JSON and fall back to live article
         }
     }
 }
