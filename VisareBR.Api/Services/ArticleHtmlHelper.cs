@@ -3,8 +3,10 @@ using Microsoft.Extensions.Logging;
 using SixLabors.ImageSharp;
 using SixLabors.ImageSharp.Formats.Webp;
 using SixLabors.ImageSharp.Processing;
+using System.Diagnostics;
 using System.Net;
 using System.Text.RegularExpressions;
+using VisareBR.Api.Observability;
 using VisareBR.Core.Data;
 using VisareBR.Core.Entities;
 
@@ -143,6 +145,7 @@ public static class ArticleHtmlHelper
         if (commaIndex < 0) return dataUrl;
 
         string base64Payload = dataUrl.Substring(commaIndex + 1);
+        long startTimestamp = Stopwatch.GetTimestamp();
         try
         {
             byte[] rawBytes = Convert.FromBase64String(base64Payload);
@@ -156,7 +159,10 @@ public static class ArticleHtmlHelper
 
             using var outStream = new MemoryStream();
             image.SaveAsWebp(outStream, new WebpEncoder { Quality = quality });
-            string webpBase64 = Convert.ToBase64String(outStream.ToArray());
+            byte[] outBytes = outStream.ToArray();
+            string webpBase64 = Convert.ToBase64String(outBytes);
+            double elapsedMs = Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds;
+            VisareBRTelemetry.RecordImageConversion("webp_encode", elapsedMs, outBytes.Length, converted: true);
             return $"data:image/webp;base64,{webpBase64}";
         }
         catch
@@ -182,6 +188,7 @@ public static class ArticleHtmlHelper
 
     public static async Task ConvertAllLegacyDatabaseImagesToWebpAsync(ApplicationDbContext context, ILogger logger)
     {
+        using var activity = VisareBRTelemetry.StartActivity("Startup.ConvertLegacyImagesToWebp");
         var articles = await context.Articles
             .Include(a => a.ContentBlocks)
             .ToListAsync();
@@ -243,6 +250,8 @@ public static class ArticleHtmlHelper
             }
         }
 
+        activity?.SetTag("converted_count", convertedCount);
+        activity?.SetTag("articles_scanned", articles.Count);
         if (convertedCount > 0)
         {
             logger.LogInformation("Converted {Count} legacy article images in PostgreSQL to WebP.", convertedCount);

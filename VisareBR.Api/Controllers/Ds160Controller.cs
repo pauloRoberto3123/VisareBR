@@ -6,6 +6,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using VisareBR.Api.Observability;
 using VisareBR.Core.Data;
 using VisareBR.Core.Entities;
 
@@ -96,6 +97,7 @@ public class Ds160Controller : ControllerBase
 
         _context.Ds160Submissions.Add(submission);
         await _context.SaveChangesAsync();
+        VisareBRTelemetry.RecordDs160Event("submitted");
 
         return Ok(new { message = "Formulário recebido e criptografado com segurança." });
     }
@@ -219,6 +221,7 @@ public class Ds160Controller : ControllerBase
 
         submission.JsonData = updated.JsonData;
         await _context.SaveChangesAsync();
+        VisareBRTelemetry.RecordDs160Event("updated");
         return NoContent();
     }
 }

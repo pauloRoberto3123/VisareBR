@@ -1,12 +1,17 @@
+using Microsoft.AspNetCore.Diagnostics.HealthChecks;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
+using System.Text.Json;
 using VisareBR.Core.Data;
 using VisareBR.Core.Entities;
 using VisareBR.Core.Events;
 using VisareBR.Api.Data; // Add this line
+using VisareBR.Api.Observability;
 using VisareBR.Api.Services;
 
 var builder = WebApplication.CreateBuilder(args);
+
+builder.AddVisareObservability();
 
 // Add services to the container.
 var databaseUrl = Environment.GetEnvironmentVariable("DATABASE_URL");
@@ -71,6 +76,7 @@ var app = builder.Build();
 // Seed the database
 using (var scope = app.Services.CreateScope())
 {
+    using var startupActivity = VisareBRTelemetry.StartActivity("Startup.DatabaseInitialization");
     var services = scope.ServiceProvider;
     try
     {
@@ -84,6 +90,7 @@ using (var scope = app.Services.CreateScope())
     }
     catch (Exception ex)
     {
+        startupActivity?.SetTag("error", true);
         var logger = services.GetRequiredService<ILogger<Program>>();
         logger.LogError(ex, "An error occurred seeding the DB.");
     }
@@ -147,6 +154,32 @@ app.UseAuthorization();
 app.MapControllers(); // Add this line
 
 app.MapGroup("/api/identity").MapIdentityApi<ApplicationUser>();
+
+app.MapHealthChecks("/health", new HealthCheckOptions
+{
+    ResponseWriter = async (context, report) =>
+    {
+        context.Response.ContentType = "application/json; charset=utf-8";
+        var payload = new
+        {
+            status = report.Status.ToString(),
+            totalDurationMs = Math.Round(report.TotalDuration.TotalMilliseconds, 1),
+            checks = report.Entries.Select(entry => new
+            {
+                name = entry.Key,
+                status = entry.Value.Status.ToString(),
+                description = entry.Value.Description,
+                data = entry.Value.Data
+            })
+        };
+        await context.Response.WriteAsync(JsonSerializer.Serialize(payload));
+    }
+});
+
+app.MapHealthChecks("/health/live", new HealthCheckOptions
+{
+    Predicate = _ => false
+});
 
 app.MapFallback(async (HttpContext httpContext, SpaPrerenderService prerenderService) =>
 {
