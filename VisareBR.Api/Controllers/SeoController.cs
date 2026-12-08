@@ -3,9 +3,12 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Caching.Memory;
 using SixLabors.ImageSharp;
 using SixLabors.ImageSharp.Formats.Webp;
+using SixLabors.ImageSharp.Processing;
+using System.Diagnostics;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Xml;
+using VisareBR.Api.Observability;
 using VisareBR.Api.Services;
 using VisareBR.Core.Data;
 using VisareBR.Core.Entities;
@@ -35,6 +38,7 @@ public class SeoController : ControllerBase
         sb.AppendLine("Allow: /");
         sb.AppendLine("Disallow: /admin");
         sb.AppendLine("Disallow: /login");
+        sb.AppendLine("Disallow: /health");
         sb.AppendLine("Disallow: /api/identity/");
         sb.AppendLine("Disallow: /api/ds160/admin");
         sb.AppendLine("Disallow: /api/evaluations/admin");
@@ -50,6 +54,7 @@ public class SeoController : ControllerBase
         const string cacheKey = "sitemap_xml";
         if (!_cache.TryGetValue(cacheKey, out string? xmlContent) || string.IsNullOrEmpty(xmlContent))
         {
+            VisareBRTelemetry.RecordCacheOperation("sitemap", "miss");
             var articles = await _context.Articles
                 .AsNoTracking()
                 .OrderByDescending(a => a.UpdatedAt ?? a.CreatedAt)
@@ -118,6 +123,10 @@ public class SeoController : ControllerBase
             xmlContent = Encoding.UTF8.GetString(ms.ToArray());
             _cache.Set(cacheKey, xmlContent, TimeSpan.FromHours(2));
         }
+        else
+        {
+            VisareBRTelemetry.RecordCacheOperation("sitemap", "hit");
+        }
 
         return Content(xmlContent, "application/xml", Encoding.UTF8);
     }
@@ -152,9 +161,11 @@ public class SeoController : ControllerBase
         string cacheKey = $"article_img_{slug}_txt_{order}_{index}";
         if (_cache.TryGetValue(cacheKey, out byte[]? cachedWebpBytes) && cachedWebpBytes != null)
         {
+            VisareBRTelemetry.RecordCacheOperation("article_img", "hit");
             Response.Headers["Cache-Control"] = "public, max-age=604800";
             return File(cachedWebpBytes, "image/webp");
         }
+        VisareBRTelemetry.RecordCacheOperation("article_img", "miss");
 
         var article = await _context.Articles
             .AsNoTracking()
@@ -182,9 +193,11 @@ public class SeoController : ControllerBase
         string cacheKey = $"article_img_{slug}_blk_{order}";
         if (_cache.TryGetValue(cacheKey, out byte[]? cachedWebpBytes) && cachedWebpBytes != null)
         {
+            VisareBRTelemetry.RecordCacheOperation("article_img", "hit");
             Response.Headers["Cache-Control"] = "public, max-age=604800";
             return File(cachedWebpBytes, "image/webp");
         }
+        VisareBRTelemetry.RecordCacheOperation("article_img", "miss");
 
         var article = await _context.Articles
             .AsNoTracking()
@@ -208,9 +221,11 @@ public class SeoController : ControllerBase
         string cacheKey = $"article_img_{slug}";
         if (_cache.TryGetValue(cacheKey, out byte[]? cachedWebpBytes) && cachedWebpBytes != null)
         {
+            VisareBRTelemetry.RecordCacheOperation("article_img", "hit");
             Response.Headers["Cache-Control"] = "public, max-age=604800";
             return File(cachedWebpBytes, "image/webp");
         }
+        VisareBRTelemetry.RecordCacheOperation("article_img", "miss");
 
         var rawImage = await _context.Articles
             .AsNoTracking()
@@ -235,10 +250,15 @@ public class SeoController : ControllerBase
             string mimeType = header.Split(';')[0].Trim().ToLowerInvariant();
             string base64Data = dataOrUrl.Substring(commaIndex + 1);
 
+            using var activity = VisareBRTelemetry.StartActivity("Seo.ServeImageAsWebp");
+            activity?.SetTag("image.source_mime", mimeType);
+            long startTimestamp = Stopwatch.GetTimestamp();
+
             try
             {
                 byte[] rawBytes = Convert.FromBase64String(base64Data);
                 byte[] webpBytes;
+                bool converted = false;
 
                 if (mimeType == "image/webp")
                 {
@@ -250,7 +270,13 @@ public class SeoController : ControllerBase
                     using var outStream = new MemoryStream();
                     image.SaveAsWebp(outStream, new WebpEncoder { Quality = 78 });
                     webpBytes = outStream.ToArray();
+                    converted = true;
                 }
+
+                double elapsedMs = Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds;
+                activity?.SetTag("image.bytes", webpBytes.Length);
+                activity?.SetTag("image.converted", converted);
+                VisareBRTelemetry.RecordImageConversion("seo_endpoint", elapsedMs, webpBytes.Length, converted);
 
                 _cache.Set(cacheKey, webpBytes, TimeSpan.FromHours(6));
                 Response.Headers["Cache-Control"] = "public, max-age=604800";
@@ -258,6 +284,7 @@ public class SeoController : ControllerBase
             }
             catch
             {
+                activity?.SetTag("error", true);
                 return NotFound();
             }
         }

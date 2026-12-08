@@ -26,6 +26,11 @@ ENV DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE=false
 ENV DOTNET_SYSTEM_IO_DISABLEFILEWATCHING=true
 ENV DOTNET_USE_POLLING_FILE_WATCHER=true
 
+# Tune .NET 8 Garbage Collector for 512 MB Render containers (Workstation GC, ~336 MiB heap cap, LOH compaction)
+ENV DOTNET_GCServer=0
+ENV DOTNET_GCHeapHardLimit=0x15000000
+ENV DOTNET_GCConserveMemory=7
+
 # Copy Backend Build
 COPY --from=build-backend /app/publish .
 

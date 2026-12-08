@@ -1,11 +1,13 @@
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Caching.Memory;
+using System.Diagnostics;
 using System.Net;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using VisareBR.Api.Observability;
 using VisareBR.Core.Data;
 using VisareBR.Core.Entities;
 
@@ -72,11 +74,21 @@ public class SpaPrerenderService
 
     private async Task<string> RenderArticleHtmlAsync(string template, string slug)
     {
+        long startTimestamp = Stopwatch.GetTimestamp();
+        using var activity = VisareBRTelemetry.StartActivity("Prerender.Article");
+        activity?.SetTag("article.slug", slug);
+
         string cacheKey = $"article_prerender_{slug}";
         if (_cache.TryGetValue(cacheKey, out string? cachedHtml) && !string.IsNullOrEmpty(cachedHtml))
         {
+            activity?.SetTag("cache.hit", true);
+            VisareBRTelemetry.RecordCacheOperation("article_prerender", "hit");
+            VisareBRTelemetry.RecordPrerender("article", cacheHit: true, Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds);
             return cachedHtml;
         }
+
+        activity?.SetTag("cache.hit", false);
+        VisareBRTelemetry.RecordCacheOperation("article_prerender", "miss");
 
         var article = await _context.Articles
             .AsNoTracking()
@@ -344,11 +356,16 @@ public class SpaPrerenderService
         );
 
         _cache.Set(cacheKey, finalHtml, TimeSpan.FromHours(1));
+        VisareBRTelemetry.RecordPrerender("article", cacheHit: false, Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds);
         return finalHtml;
     }
 
     private async Task<string> RenderStaticRouteHtmlAsync(string template, string path)
     {
+        long startTimestamp = Stopwatch.GetTimestamp();
+        using var activity = VisareBRTelemetry.StartActivity("Prerender.StaticRoute");
+        activity?.SetTag("route.path", path);
+
         var routeMeta = GetRouteMetadata(path);
         string canonicalUrl = path == "/" ? $"{BaseUrl}/" : $"{BaseUrl}{path}";
 
@@ -428,7 +445,7 @@ public class SpaPrerenderService
         bodySb.Append("<li><a href=\"/contato\">Contato</a></li>");
         bodySb.Append("</ul></nav></main>");
 
-        return InjectSeoIntoTemplate(
+        string html = InjectSeoIntoTemplate(
             template,
             routeMeta.Title,
             routeMeta.Description,
@@ -438,6 +455,8 @@ public class SpaPrerenderService
             jsonLdScript,
             bodySb.ToString()
         );
+        VisareBRTelemetry.RecordPrerender("static", cacheHit: false, Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds);
+        return html;
     }
 
     private static (string Title, string H1, string Description) GetRouteMetadata(string path)

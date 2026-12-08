@@ -5,6 +5,7 @@ using Microsoft.Extensions.Caching.Memory;
 using System.Security.Claims;
 using System.Text;
 using System.Text.RegularExpressions;
+using VisareBR.Api.Observability;
 using VisareBR.Api.Services;
 using VisareBR.Core.Data;
 using VisareBR.Core.Entities;
@@ -54,6 +55,7 @@ public class BlogController : ControllerBase
         const string cacheKey = "articles_list_all";
         if (!_cache.TryGetValue(cacheKey, out List<Article>? articles))
         {
+            VisareBRTelemetry.RecordCacheOperation("articles_list", "miss");
             articles = await _context.Articles
                 .AsNoTracking()
                 .Include(a => a.Author)
@@ -74,6 +76,10 @@ public class BlogController : ControllerBase
 
             _cache.Set(cacheKey, articles, cacheOptions);
         }
+        else
+        {
+            VisareBRTelemetry.RecordCacheOperation("articles_list", "hit");
+        }
 
         return Ok(articles);
     }
@@ -89,6 +95,7 @@ public class BlogController : ControllerBase
         string cacheKey = $"article_slug_{slug}";
         if (!_cache.TryGetValue(cacheKey, out Article? article))
         {
+            VisareBRTelemetry.RecordCacheOperation("article_slug", "miss");
             article = await _context.Articles
                 .AsNoTracking()
                 .Include(a => a.Author)
@@ -105,6 +112,10 @@ public class BlogController : ControllerBase
                 .SetAbsoluteExpiration(TimeSpan.FromDays(1));
 
             _cache.Set(cacheKey, article, cacheOptions);
+        }
+        else
+        {
+            VisareBRTelemetry.RecordCacheOperation("article_slug", "hit");
         }
 
         return Ok(article);
