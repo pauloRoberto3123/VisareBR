@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react';
-import { useParams, Link, useNavigate } from 'react-router-dom';
-import { getArticleBySlug, getArticles } from '../api/blogService';
+import { useParams, Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { getAdminPreviewBySlug, getArticleBySlug, getArticles } from '../api/blogService';
 import type { Article, ArticleBlock } from '../api/blogService';
-import { ArrowLeft, Calendar, User, Clock, AlignLeft, ChevronRight, Award } from 'lucide-react';
+import { getStoredToken } from '../api/authService';
+import { ArrowLeft, Calendar, User, Clock, AlignLeft, ChevronRight, Award, Eye } from 'lucide-react';
 import BlockRenderer from '../components/BlockRenderer';
 import ErrorBoundary from '../components/ErrorBoundary';
 import { useSettings } from '../context/SettingsContext';
@@ -123,8 +124,10 @@ function resolveCanonicalImageUrl(featuredImageUrl: string | undefined, slug: st
 
 export default function BlogPost() {
   const { slug } = useParams<{ slug: string }>();
+  const [searchParams] = useSearchParams();
+  const isPreviewMode = searchParams.get('preview') === 'true' && Boolean(getStoredToken());
   const navigate = useNavigate();
-  const initialPreloaded = getPreloadedArticle(slug);
+  const initialPreloaded = isPreviewMode ? null : getPreloadedArticle(slug);
   const initialProcessed = initialPreloaded && Array.isArray(initialPreloaded.contentBlocks)
     ? processBlocks(initialPreloaded.contentBlocks, initialPreloaded.title || '')
     : { processedBlocks: [], headings: [] };
@@ -140,7 +143,7 @@ export default function BlogPost() {
 
   useEffect(() => {
     if (slug) {
-      const preloaded = getPreloadedArticle(slug);
+      const preloaded = isPreviewMode ? null : getPreloadedArticle(slug);
       if (preloaded) {
         setPost(preloaded);
         if (Array.isArray(preloaded.contentBlocks)) {
@@ -156,7 +159,9 @@ export default function BlogPost() {
         setLoading(true);
       }
 
-      getArticleBySlug(slug)
+      const fetchRequest = isPreviewMode ? getAdminPreviewBySlug(slug) : getArticleBySlug(slug);
+
+      fetchRequest
         .then((res: any) => {
           const article = res?.data;
           if (!article || typeof article !== 'object') {
@@ -164,7 +169,7 @@ export default function BlogPost() {
             return;
           }
           // If the article was renamed and resolved via redirect, replace the browser URL with the canonical new slug
-          if (article.slug && article.slug !== slug) {
+          if (!isPreviewMode && article.slug && article.slug !== slug) {
             navigate(`/artigos/${article.slug}`, { replace: true });
           }
           setPost(article);
@@ -386,6 +391,12 @@ export default function BlogPost() {
     return () => window.removeEventListener('scroll', handleScroll);
   }, [headings, activeId]);
 
+  useEffect(() => {
+    if (slug) {
+      // Trigger re-fetch if preview param changes
+    }
+  }, [isPreviewMode, slug]);
+
   if (loading) return <div className="py-20 text-center text-primary font-medium">Carregando artigo...</div>;
   if (!post) return <div className="py-20 text-center text-primary font-medium">Artigo não encontrado.</div>;
 
@@ -398,6 +409,17 @@ export default function BlogPost() {
   return (
     <article className="bg-secondary py-12">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+
+        {isPreviewMode && (
+          <div className="mb-6 bg-amber-50 border border-amber-300 text-amber-900 px-4 py-3 rounded-xl flex items-center justify-between gap-3 text-sm font-semibold">
+            <span className="flex items-center gap-2">
+              <Eye size={16} /> Modo Pré-visualização (Rascunho) — Apenas administradores logados veem esta versão.
+            </span>
+            <Link to="/admin" className="underline font-bold hover:text-amber-700">
+              Voltar ao painel
+            </Link>
+          </div>
+        )}
 
         {/* Breadcrumb Navigation */}
         <div className="max-w-7xl mx-auto mb-8 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">

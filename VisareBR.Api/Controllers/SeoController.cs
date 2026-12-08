@@ -57,6 +57,7 @@ public class SeoController : ControllerBase
             VisareBRTelemetry.RecordCacheOperation("sitemap", "miss");
             var articles = await _context.Articles
                 .AsNoTracking()
+                .Where(a => a.IsPublished)
                 .OrderByDescending(a => a.UpdatedAt ?? a.CreatedAt)
                 .Select(a => new { a.Slug, a.CreatedAt, a.UpdatedAt })
                 .ToListAsync();

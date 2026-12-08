@@ -33,6 +33,9 @@ public class Article
     public string? AuthorName { get; set; }
     public bool ShowInVisaDropdown { get; set; } = false;
     public bool ShowInOthersDropdown { get; set; } = false;
+    public bool IsPublished { get; set; } = true;
+    public string? DraftJson { get; set; }
+    public DateTime? DraftUpdatedAt { get; set; }
 }
 
 [JsonPolymorphic(TypeDiscriminatorPropertyName = "type")]
@@ -87,6 +90,25 @@ public class Evaluation
     public int Rating { get; set; } // 1 to 5
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
     public bool IsApproved { get; set; } = false;
+}
+
+public class ProfileEvaluationLead
+{
+    public int Id { get; set; }
+    public string Protocol { get; set; } = string.Empty;
+    public string ApplicantName { get; set; } = string.Empty;
+    public string Whatsapp { get; set; } = string.Empty;
+    public string Objective { get; set; } = string.Empty;
+    public string RecommendedVisa { get; set; } = string.Empty;
+    public int EstimatedApprovalPercent { get; set; }
+    public string LevelLabel { get; set; } = string.Empty;
+    public string? UtmSource { get; set; }
+    public string? UtmMedium { get; set; }
+    public string? UtmCampaign { get; set; }
+    public string? Referrer { get; set; }
+    public string? LandingPage { get; set; }
+    public string? OriginPage { get; set; }
+    public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
 }
 
 public class SiteSettings

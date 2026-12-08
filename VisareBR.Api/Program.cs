@@ -43,6 +43,13 @@ builder.Services.AddDbContext<ApplicationDbContext>(options =>
 builder.Services.AddIdentityApiEndpoints<ApplicationUser>()
     .AddEntityFrameworkStores<ApplicationDbContext>();
 
+builder.Services.AddOptions<Microsoft.AspNetCore.Authentication.BearerToken.BearerTokenOptions>(IdentityConstants.BearerScheme)
+    .Configure(options =>
+    {
+        options.BearerTokenExpiration = TimeSpan.FromHours(2);
+        options.RefreshTokenExpiration = TimeSpan.FromDays(30);
+    });
+
 builder.Services.AddAuthorization();
 
 builder.Services.AddControllers(); // Add this line
@@ -107,10 +114,37 @@ if (app.Environment.IsDevelopment())
 app.UseHttpsRedirection();
 app.UseResponseCompression();
 
-// 301 Permanent Redirect Middleware for renamed article slugs (/artigos/{oldSlug})
+// 301 Permanent Redirect Middleware for legacy /blog routes and renamed article slugs (/artigos/{oldSlug})
 app.Use(async (context, next) =>
 {
     var path = context.Request.Path.Value ?? string.Empty;
+    string query = context.Request.QueryString.HasValue ? context.Request.QueryString.Value! : string.Empty;
+
+    if (path.Equals("/blog", StringComparison.OrdinalIgnoreCase) ||
+        path.Equals("/blog/", StringComparison.OrdinalIgnoreCase))
+    {
+        context.Response.StatusCode = StatusCodes.Status301MovedPermanently;
+        context.Response.Headers.Location = $"/artigos{query}";
+        VisareBRTelemetry.RecordSeoRedirect("legacy_blog_root");
+        return;
+    }
+
+    if (path.StartsWith("/blog/", StringComparison.OrdinalIgnoreCase))
+    {
+        string rawSlug = path.Substring("/blog/".Length).Trim('/');
+        if (!string.IsNullOrWhiteSpace(rawSlug) && !rawSlug.Contains('/'))
+        {
+            var redirectSvc = context.RequestServices.GetRequiredService<ISlugRedirectService>();
+            string targetSlug = redirectSvc.TryGetTargetSlug(rawSlug, out string resolvedSlug)
+                ? resolvedSlug
+                : rawSlug;
+            context.Response.StatusCode = StatusCodes.Status301MovedPermanently;
+            context.Response.Headers.Location = $"/artigos/{targetSlug}{query}";
+            VisareBRTelemetry.RecordSeoRedirect("legacy_blog_article");
+            return;
+        }
+    }
+
     if (path.StartsWith("/artigos/", StringComparison.OrdinalIgnoreCase))
     {
         string rawSlug = path.Substring("/artigos/".Length).Trim('/');
@@ -119,9 +153,9 @@ app.Use(async (context, next) =>
             var redirectSvc = context.RequestServices.GetRequiredService<ISlugRedirectService>();
             if (redirectSvc.TryGetTargetSlug(rawSlug, out string targetSlug))
             {
-                string query = context.Request.QueryString.HasValue ? context.Request.QueryString.Value! : string.Empty;
                 context.Response.StatusCode = StatusCodes.Status301MovedPermanently;
                 context.Response.Headers.Location = $"/artigos/{targetSlug}{query}";
+                VisareBRTelemetry.RecordSeoRedirect("article_slug");
                 return;
             }
         }
@@ -183,9 +217,14 @@ app.MapHealthChecks("/health/live", new HealthCheckOptions
 
 app.MapFallback(async (HttpContext httpContext, SpaPrerenderService prerenderService) =>
 {
-    var html = await prerenderService.RenderPageHtmlAsync(httpContext.Request.Path.Value ?? "/");
+    var result = await prerenderService.RenderPageAsync(httpContext.Request.Path.Value ?? "/");
+    httpContext.Response.StatusCode = result.StatusCode;
+    if (result.NoIndex)
+    {
+        httpContext.Response.Headers["X-Robots-Tag"] = "noindex, nofollow";
+    }
     httpContext.Response.ContentType = "text/html; charset=utf-8";
-    await httpContext.Response.WriteAsync(html);
+    await httpContext.Response.WriteAsync(result.Html);
 });
 
 app.Run();

@@ -1,8 +1,17 @@
-import { useState, useEffect } from 'react';
-import api from '../api/blogService';
-import type { Article, ArticleBlock, Evaluation, Ds160Submission, FaqItem } from '../api/blogService';
+import { useState, useEffect, useRef } from 'react';
+import api, {
+  getAdminArticles,
+  getAdminArticleById,
+  getRedirects,
+  createRedirect,
+  deleteRedirect,
+  getAdminProfileEvaluationLeads,
+  deleteAdminProfileEvaluationLead
+} from '../api/blogService';
+import type { Article, ArticleBlock, Evaluation, Ds160Submission, FaqItem, SlugRedirectEntry, ProfileEvaluationLead } from '../api/blogService';
+import { clearAuthSession, getRememberMe } from '../api/authService';
 import type { Plan } from './PricingSection';
-import { Plus, Trash2, CheckCircle, XCircle, DollarSign, LogOut, BarChart3, FileText, MessageSquare, TrendingUp, Edit, Upload, ChevronDown, ChevronUp, AlertCircle } from 'lucide-react';
+import { Plus, Trash2, CheckCircle, XCircle, DollarSign, LogOut, BarChart3, FileText, MessageSquare, TrendingUp, Edit, Upload, ChevronDown, ChevronUp, AlertCircle, Eye, ExternalLink, Save } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import ReactQuill, { Quill } from 'react-quill-new';
 import 'react-quill-new/dist/quill.snow.css';
@@ -55,8 +64,12 @@ interface StandaloneService {
 
 export default function AdminDashboard() {
   const navigate = useNavigate();
-  const [activeTab, setActiveTab] = useState<'overview' | 'blog' | 'evaluations' | 'settings' | 'ds160' | 'pricing' | 'metrics' | 'menu-vistos' | 'carousel' | 'faq'>('overview');
+  const [activeTab, setActiveTab] = useState<'overview' | 'blog' | 'redirects' | 'profile-leads' | 'evaluations' | 'settings' | 'ds160' | 'pricing' | 'metrics' | 'menu-vistos' | 'carousel' | 'faq'>('overview');
   const [posts, setPosts] = useState<Article[]>([]);
+  const [profileLeads, setProfileLeads] = useState<ProfileEvaluationLead[]>([]);
+  const [redirectsList, setRedirectsList] = useState<SlugRedirectEntry[]>([]);
+  const [newRedirectOld, setNewRedirectOld] = useState('');
+  const [newRedirectNew, setNewRedirectNew] = useState('');
   const [evals, setEvals] = useState<Evaluation[]>([]);
   const [ds160Forms, setDs160Forms] = useState<Ds160Submission[]>([]);
   const [selectedDs160, setSelectedDs160] = useState<Ds160Submission | null>(null);
@@ -377,6 +390,9 @@ export default function AdminDashboard() {
   });
   const [editorMode, setEditorMode] = useState<'list' | 'create' | 'edit'>('list');
   const [editingPostId, setEditingPostId] = useState<number | null>(null);
+  const [editingPostSlug, setEditingPostSlug] = useState<string | null>(null);
+  const [autoSaveStatus, setAutoSaveStatus] = useState<string>('');
+  const [isSavingPost, setIsSavingPost] = useState<boolean>(false);
   const [isDraggingBlogImage, setIsDraggingBlogImage] = useState(false);
 
   const addBlock = (type: 'text' | 'image' | 'video' | 'button' | 'recommendation') => {
@@ -580,12 +596,15 @@ export default function AdminDashboard() {
   }, [activeTab]);
 
   const handleManualLogout = () => {
-    localStorage.removeItem('token');
+    clearAuthSession();
     navigate('/login');
   };
 
-  // Inactivity Logout Timer (15 minutos)
+  // Inactivity Logout Timer (15 minutos) — desativado quando "Manter conectado por 30 dias" estiver ativo
   useEffect(() => {
+    if (getRememberMe()) {
+      return;
+    }
     let timeoutId: ReturnType<typeof setTimeout>;
 
     const resetTimer = () => {
@@ -610,7 +629,7 @@ export default function AdminDashboard() {
     try {
       if (activeTab === 'overview') {
         const [postsRes, evalsRes, ds160Res] = await Promise.all([
-          api.get('/blog'),
+          getAdminArticles(),
           api.get('/evaluations/admin'),
           api.get('/ds160/admin')
         ]);
@@ -618,8 +637,14 @@ export default function AdminDashboard() {
         setEvals(Array.isArray(evalsRes?.data) ? evalsRes.data : []);
         setDs160Forms(Array.isArray(ds160Res?.data) ? ds160Res.data : []);
       } else if (activeTab === 'blog' || activeTab === 'menu-vistos') {
-        const res = await api.get('/blog');
+        const res = await getAdminArticles();
         setPosts(Array.isArray(res?.data) ? res.data : []);
+      } else if (activeTab === 'redirects') {
+        const res = await getRedirects();
+        setRedirectsList(Array.isArray(res?.data) ? res.data : []);
+      } else if (activeTab === 'profile-leads') {
+        const res = await getAdminProfileEvaluationLeads();
+        setProfileLeads(Array.isArray(res?.data) ? res.data : []);
       } else if (activeTab === 'evaluations') {
         const res = await api.get('/evaluations/admin');
         setEvals(Array.isArray(res?.data) ? res.data : []);
@@ -654,21 +679,29 @@ export default function AdminDashboard() {
     }
   };
 
-  const handleSavePost = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (newPost.contentBlocks.length === 0) {
-      alert('O artigo precisa ter pelo menos um bloco de conteúdo.');
-      return;
-    }
+  const saveArticle = async (publish: boolean, isAutoSave = false) => {
+    if (isSavingPost) return;
 
-    // Validate accessibility
-    for (const block of newPost.contentBlocks) {
-      if (block.type === 'image' && !block.altText) {
-        alert('Todos os blocos de imagem precisam de um texto alternativo (alt text) para acessibilidade.');
+    if (isAutoSave) {
+      if (!newPost.title.trim() || newPost.contentBlocks.length === 0) return;
+    } else {
+      if (!newPost.title.trim()) {
+        alert('Informe o título do artigo.');
         return;
+      }
+      if (newPost.contentBlocks.length === 0) {
+        alert('O artigo precisa ter pelo menos um bloco de conteúdo.');
+        return;
+      }
+      for (const block of newPost.contentBlocks) {
+        if (block.type === 'image' && !block.altText) {
+          alert('Todos os blocos de imagem precisam de um texto alternativo (alt text) para acessibilidade.');
+          return;
+        }
       }
     }
 
+    setIsSavingPost(true);
     try {
       const tagsArray = newPost.tags
         ? newPost.tags.split(',').map(t => t.trim()).filter(Boolean).slice(0, 3)
@@ -685,16 +718,36 @@ export default function AdminDashboard() {
         contentBlocks: newPost.contentBlocks,
         authorName: newPost.authorName,
         showInVisaDropdown: newPost.showInVisaDropdown,
-        showInOthersDropdown: newPost.showInOthersDropdown
+        showInOthersDropdown: newPost.showInOthersDropdown,
+        isPublished: publish
       };
 
       if (editorMode === 'edit' && editingPostId !== null) {
         await api.put(`/blog/${editingPostId}`, payload);
-        alert('Artigo atualizado com sucesso!');
       } else {
-        await api.post('/blog', payload);
-        alert('Artigo publicado com sucesso!');
+        const res = await api.post<Article>('/blog', payload);
+        if (!publish && res?.data?.id) {
+          setEditingPostId(res.data.id);
+          setEditingPostSlug(res.data.slug);
+          setEditorMode('edit');
+        }
       }
+
+      const nowTime = new Date().toLocaleTimeString('pt-BR');
+      if (isAutoSave) {
+        setAutoSaveStatus(`Rascunho salvo automaticamente às ${nowTime}`);
+        fetchData();
+        return;
+      }
+
+      if (!publish) {
+        setAutoSaveStatus(`Rascunho salvo às ${nowTime}`);
+        alert('Rascunho salvo com sucesso!');
+        fetchData();
+        return;
+      }
+
+      alert(editorMode === 'edit' ? 'Artigo publicado/atualizado com sucesso!' : 'Artigo publicado com sucesso!');
       setNewPost({
         title: '',
         summary: '',
@@ -709,28 +762,67 @@ export default function AdminDashboard() {
         showInOthersDropdown: false
       });
       setEditingPostId(null);
+      setEditingPostSlug(null);
+      setAutoSaveStatus('');
       setEditorMode('list');
       fetchData();
-    } catch (err) {
-      alert('Erro ao salvar o artigo.');
+    } catch {
+      if (!isAutoSave) {
+        alert('Erro ao salvar o artigo.');
+      }
+    } finally {
+      setIsSavingPost(false);
     }
   };
 
-  const handleEditClick = (post: any) => {
+  const handleSavePost = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await saveArticle(true, false);
+  };
+
+  const saveArticleRef = useRef(saveArticle);
+  saveArticleRef.current = saveArticle;
+
+  // Auto-save draft every 60 seconds while editing/creating an article
+  useEffect(() => {
+    if (activeTab !== 'blog' || (editorMode !== 'create' && editorMode !== 'edit')) {
+      return;
+    }
+    const intervalId = setInterval(() => {
+      saveArticleRef.current(false, true);
+    }, 60000);
+    return () => clearInterval(intervalId);
+  }, [activeTab, editorMode]);
+
+  const handleEditClick = async (post: Article) => {
+    let sourcePost = post;
+    try {
+      const res = await getAdminArticleById(post.id);
+      if (res?.data) {
+        sourcePost = res.data;
+      }
+    } catch {
+      // Fallback to list item if detail fetch fails
+    }
+
     setNewPost({
-      title: post.title,
-      summary: post.summary,
-      readTimeMinutes: post.readTimeMinutes || 3,
-      featuredImageUrl: post.featuredImageUrl || '',
-      metaTitle: post.metaTitle || '',
-      metaDescription: post.metaDescription || '',
-      tags: Array.isArray(post.tags) ? post.tags.join(', ') : (post.tags || ''),
-      contentBlocks: post.contentBlocks || [],
-      authorName: post.authorName || '',
-      showInVisaDropdown: post.showInVisaDropdown || false,
-      showInOthersDropdown: post.showInOthersDropdown || false
+      title: sourcePost.title,
+      summary: sourcePost.summary,
+      readTimeMinutes: sourcePost.readTimeMinutes || 3,
+      featuredImageUrl: sourcePost.featuredImageUrl || '',
+      metaTitle: sourcePost.metaTitle || '',
+      metaDescription: sourcePost.metaDescription || '',
+      tags: Array.isArray(sourcePost.tags) ? sourcePost.tags.join(', ') : (sourcePost.tags || ''),
+      contentBlocks: sourcePost.contentBlocks || [],
+      authorName: sourcePost.authorName || '',
+      showInVisaDropdown: sourcePost.showInVisaDropdown || false,
+      showInOthersDropdown: sourcePost.showInOthersDropdown || false
     });
-    setEditingPostId(post.id);
+    setEditingPostId(sourcePost.id);
+    setEditingPostSlug(sourcePost.slug);
+    setAutoSaveStatus(sourcePost.hasPendingDraft && sourcePost.draftUpdatedAt
+      ? `Rascunho pendente carregado (${new Date(sourcePost.draftUpdatedAt).toLocaleString('pt-BR')})`
+      : '');
     setEditorMode('edit');
   };
 
@@ -749,6 +841,8 @@ export default function AdminDashboard() {
       showInOthersDropdown: false
     });
     setEditingPostId(null);
+    setEditingPostSlug(null);
+    setAutoSaveStatus('');
     setEditorMode('create');
   };
 
@@ -973,6 +1067,18 @@ export default function AdminDashboard() {
           Gerenciar Artigos
         </button>
         <button
+          onClick={() => setActiveTab('redirects')}
+          className={`pb-4 px-4 font-bold transition-colors ${activeTab === 'redirects' ? 'border-b-4 border-accent-gold text-accent-gold' : 'text-dark-gray hover:text-primary'}`}
+        >
+          Redirecionamentos 301
+        </button>
+        <button
+          onClick={() => setActiveTab('profile-leads')}
+          className={`pb-4 px-4 font-bold transition-colors ${activeTab === 'profile-leads' ? 'border-b-4 border-accent-gold text-accent-gold' : 'text-dark-gray hover:text-primary'}`}
+        >
+          Leads (Avaliação)
+        </button>
+        <button
           onClick={() => setActiveTab('carousel')}
           className={`pb-4 px-4 font-bold transition-colors ${activeTab === 'carousel' ? 'border-b-4 border-accent-gold text-accent-gold' : 'text-dark-gray hover:text-primary'}`}
         >
@@ -1152,7 +1258,20 @@ export default function AdminDashboard() {
                   )}
                   <div className="p-6 flex-1 flex flex-col justify-between">
                     <div>
-                      <div className="flex items-center gap-2 mb-2">
+                      <div className="flex flex-wrap items-center gap-2 mb-2">
+                        {post.isPublished === false ? (
+                          <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-800 border border-amber-300">
+                            Rascunho
+                          </span>
+                        ) : post.hasPendingDraft ? (
+                          <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-blue-100 text-blue-800 border border-blue-300">
+                            Publicado + Rascunho pendente
+                          </span>
+                        ) : (
+                          <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-300">
+                            Publicado
+                          </span>
+                        )}
                         <span className="text-xs text-dark-gray/60 font-semibold uppercase tracking-wider">
                           {new Date(post.createdAt).toLocaleDateString('pt-BR')}
                         </span>
@@ -1168,7 +1287,15 @@ export default function AdminDashboard() {
                       <h3 className="text-xl font-bold text-primary mb-2">{post.title}</h3>
                       <p className="text-dark-gray text-sm line-clamp-2">{post.summary}</p>
                     </div>
-                    <div className="flex gap-4 mt-6 pt-4 border-t border-light-gray justify-end">
+                    <div className="flex flex-wrap gap-3 mt-6 pt-4 border-t border-light-gray justify-end">
+                      <a
+                        href={`/artigos/${post.slug}?preview=true`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="flex items-center gap-1.5 text-amber-700 hover:bg-amber-50 px-4 py-2 rounded-xl font-bold transition-colors text-sm"
+                      >
+                        <Eye size={16} /> Pré-visualizar
+                      </a>
                       <button
                         onClick={() => handleEditClick(post)}
                         className="flex items-center gap-1.5 text-primary hover:bg-primary/5 px-4 py-2 rounded-xl font-bold transition-colors text-sm cursor-pointer"
@@ -1193,29 +1320,53 @@ export default function AdminDashboard() {
       {activeTab === 'blog' && (editorMode === 'create' || editorMode === 'edit') && (
         <div className="space-y-6 animate-fade-in">
           {/* Header Bar */}
-          <div className="flex justify-between items-center border-b border-light-gray pb-4">
+          <div className="flex flex-wrap justify-between items-center gap-3 border-b border-light-gray pb-4">
             <button
-              onClick={() => { setEditorMode('list'); setEditingPostId(null); }}
+              onClick={() => { setEditorMode('list'); setEditingPostId(null); setEditingPostSlug(null); setAutoSaveStatus(''); }}
               className="text-primary font-bold hover:underline flex items-center gap-2 text-sm cursor-pointer"
             >
               ← Voltar para lista
             </button>
-            <h2 className="text-xl font-extrabold text-primary">
-              {editorMode === 'edit' ? 'Editar Artigo' : 'Novo Artigo'}
-            </h2>
-            <div className="flex gap-3">
+            <div className="text-center">
+              <h2 className="text-xl font-extrabold text-primary">
+                {editorMode === 'edit' ? 'Editar Artigo' : 'Novo Artigo'}
+              </h2>
+              {autoSaveStatus && (
+                <p className="text-xs text-dark-gray/70 font-medium mt-0.5">{autoSaveStatus}</p>
+              )}
+            </div>
+            <div className="flex flex-wrap gap-2.5">
+              {editingPostSlug && (
+                <a
+                  href={`/artigos/${editingPostSlug}?preview=true`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="bg-amber-50 text-amber-800 border border-amber-300 px-4 py-2.5 rounded-xl font-bold hover:bg-amber-100 transition-colors text-sm flex items-center gap-1.5"
+                >
+                  <Eye size={16} /> Pré-visualizar
+                </a>
+              )}
               <button
                 type="button"
-                onClick={() => { setEditorMode('list'); setEditingPostId(null); }}
-                className="bg-light-gray text-dark-gray border border-dark-gray/20 px-5 py-2.5 rounded-xl font-bold hover:bg-gray-100 transition-colors text-sm cursor-pointer"
+                onClick={() => { setEditorMode('list'); setEditingPostId(null); setEditingPostSlug(null); setAutoSaveStatus(''); }}
+                className="bg-light-gray text-dark-gray border border-dark-gray/20 px-4 py-2.5 rounded-xl font-bold hover:bg-gray-100 transition-colors text-sm cursor-pointer"
               >
                 Cancelar
               </button>
               <button
-                onClick={handleSavePost}
-                className="bg-accent-red text-secondary px-6 py-2.5 rounded-xl font-bold hover:bg-opacity-90 transition-colors text-sm shadow-md cursor-pointer"
+                type="button"
+                disabled={isSavingPost}
+                onClick={() => saveArticle(false, false)}
+                className="bg-secondary text-primary border border-primary/30 px-4 py-2.5 rounded-xl font-bold hover:bg-primary/5 transition-colors text-sm cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
               >
-                {editorMode === 'edit' ? 'Salvar Alterações' : 'Publicar Artigo'}
+                <Save size={16} /> Salvar rascunho
+              </button>
+              <button
+                onClick={handleSavePost}
+                disabled={isSavingPost}
+                className="bg-accent-red text-secondary px-6 py-2.5 rounded-xl font-bold hover:bg-opacity-90 transition-colors text-sm shadow-md cursor-pointer disabled:opacity-50"
+              >
+                {editorMode === 'edit' ? 'Publicar Alterações' : 'Publicar Artigo'}
               </button>
             </div>
           </div>
@@ -3186,6 +3337,199 @@ export default function AdminDashboard() {
                 Salvar
               </button>
             </div>
+          </div>
+        </div>
+      )}
+      {activeTab === 'profile-leads' && (
+        <div className="space-y-6 animate-fade-in">
+          <div className="bg-secondary p-6 rounded-2xl border border-light-gray shadow-sm">
+            <h2 className="text-2xl font-bold text-primary mb-2">Avaliações de Perfil & Origem (UTM)</h2>
+            <p className="text-sm text-dark-gray mb-5">
+              Acompanhe cada avaliação preenchida, a etiqueta UTM de entrada, o site de referência e a página onde o visitante clicou para iniciar.
+            </p>
+
+            {profileLeads.length > 0 && (
+              <div className="flex flex-wrap gap-3">
+                {Object.entries(
+                  profileLeads.reduce<Record<string, number>>((acc, lead) => {
+                    const key = lead.utmSource || 'Direto / Sem UTM';
+                    acc[key] = (acc[key] || 0) + 1;
+                    return acc;
+                  }, {})
+                ).map(([source, count]) => (
+                  <div key={source} className="bg-light-gray/60 border border-light-gray px-4 py-2 rounded-xl text-xs font-bold text-primary">
+                    {source}: <span className="text-accent-gold">{count}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="space-y-4">
+            {profileLeads.length === 0 ? (
+              <div className="bg-secondary p-10 text-center rounded-2xl border border-light-gray text-dark-gray text-sm">
+                Nenhuma avaliação de perfil registrada ainda.
+              </div>
+            ) : (
+              profileLeads.map((lead) => (
+                <div key={lead.id} className="bg-secondary p-5 rounded-2xl border border-light-gray shadow-sm flex flex-col gap-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono text-xs font-bold bg-primary/10 text-primary px-2.5 py-1 rounded-lg">
+                        #{lead.protocol}
+                      </span>
+                      <span className="font-bold text-primary text-base">{lead.applicantName}</span>
+                      {lead.whatsapp && (
+                        <span className="text-xs text-dark-gray font-semibold">• {lead.whatsapp}</span>
+                      )}
+                      <span className="text-xs px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 font-bold border border-emerald-200">
+                        {lead.recommendedVisa} ({lead.estimatedApprovalPercent}%)
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-3">
+                      <span className="text-xs text-dark-gray/60">
+                        {new Date(lead.createdAt).toLocaleString('pt-BR')}
+                      </span>
+                      <button
+                        onClick={async () => {
+                          if (!confirm(`Remover registro "${lead.protocol}"?`)) return;
+                          try {
+                            await deleteAdminProfileEvaluationLead(lead.id);
+                            setProfileLeads((prev) => prev.filter((l) => l.id !== lead.id));
+                          } catch {
+                            alert('Erro ao remover registro.');
+                          }
+                        }}
+                        className="text-red-600 hover:bg-red-50 px-2.5 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1 cursor-pointer"
+                      >
+                        <Trash2 size={14} /> Excluir
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2 text-xs bg-slate-50 p-3 rounded-xl border border-gray-100">
+                    <div>
+                      <span className="font-bold text-primary">UTM Source:</span>{' '}
+                      <span className="text-dark-gray">{lead.utmSource || 'Direto'}</span>
+                    </div>
+                    <div>
+                      <span className="font-bold text-primary">UTM Medium:</span>{' '}
+                      <span className="text-dark-gray">{lead.utmMedium || '—'}</span>
+                    </div>
+                    <div>
+                      <span className="font-bold text-primary">UTM Campaign:</span>{' '}
+                      <span className="text-dark-gray">{lead.utmCampaign || '—'}</span>
+                    </div>
+                    <div className="truncate">
+                      <span className="font-bold text-primary">Referrer:</span>{' '}
+                      <span className="text-dark-gray">{lead.referrer || 'Direto'}</span>
+                    </div>
+                    <div className="truncate">
+                      <span className="font-bold text-primary">1ª Página:</span>{' '}
+                      <span className="text-dark-gray">{lead.landingPage || '—'}</span>
+                    </div>
+                    <div className="truncate">
+                      <span className="font-bold text-primary">Página do Clique:</span>{' '}
+                      <span className="text-dark-gray">{lead.originPage || '—'}</span>
+                    </div>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      )}
+
+      {activeTab === 'redirects' && (
+        <div className="space-y-6 animate-fade-in">
+          <div className="bg-secondary p-6 rounded-2xl border border-light-gray shadow-sm">
+            <h2 className="text-2xl font-bold text-primary mb-2">Redirecionamentos 301</h2>
+            <p className="text-sm text-dark-gray mb-6">
+              Cadastre redirecionamentos permanentes (HTTP 301) de endereços antigos para novos slugs de artigos. Endereços redirecionados saem automaticamente do sitemap e da listagem pública.
+            </p>
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!newRedirectOld.trim() || !newRedirectNew.trim()) return;
+                try {
+                  await createRedirect(newRedirectOld, newRedirectNew);
+                  setNewRedirectOld('');
+                  setNewRedirectNew('');
+                  const res = await getRedirects();
+                  setRedirectsList(Array.isArray(res?.data) ? res.data : []);
+                } catch (err: any) {
+                  alert(err?.response?.data || 'Erro ao cadastrar redirecionamento.');
+                }
+              }}
+              className="grid grid-cols-1 md:grid-cols-3 gap-4 items-end"
+            >
+              <div>
+                <label className="block text-xs font-bold text-primary uppercase mb-1">Endereço antigo (slug ou URL)</label>
+                <input
+                  type="text"
+                  required
+                  placeholder="ex: /artigos/slug-antigo"
+                  value={newRedirectOld}
+                  onChange={(e) => setNewRedirectOld(e.target.value)}
+                  className="w-full px-4 py-2.5 border border-light-gray rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-accent-gold"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-primary uppercase mb-1">Novo endereço (slug ou URL)</label>
+                <input
+                  type="text"
+                  required
+                  placeholder="ex: /artigos/slug-novo"
+                  value={newRedirectNew}
+                  onChange={(e) => setNewRedirectNew(e.target.value)}
+                  className="w-full px-4 py-2.5 border border-light-gray rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-accent-gold"
+                />
+              </div>
+              <button
+                type="submit"
+                className="bg-primary text-secondary px-6 py-2.5 rounded-xl font-bold hover:bg-opacity-95 transition cursor-pointer flex items-center justify-center gap-2 text-sm"
+              >
+                <Plus size={18} /> Cadastrar 301
+              </button>
+            </form>
+          </div>
+
+          <div className="bg-secondary rounded-2xl border border-light-gray shadow-sm overflow-hidden">
+            {redirectsList.length === 0 ? (
+              <div className="p-8 text-center text-dark-gray text-sm">Nenhum redirecionamento cadastrado.</div>
+            ) : (
+              <div className="divide-y divide-light-gray">
+                {redirectsList.map((item) => (
+                  <div key={item.oldSlug} className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="text-sm space-y-1">
+                      <div className="font-mono text-xs text-red-700 bg-red-50 px-2 py-0.5 rounded inline-block">
+                        /artigos/{item.oldSlug}
+                      </div>
+                      <div className="text-dark-gray/60 text-xs flex items-center gap-1">
+                        <ExternalLink size={12} /> redireciona (301) para:
+                      </div>
+                      <div className="font-mono text-xs text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded inline-block">
+                        /artigos/{item.newSlug}
+                      </div>
+                    </div>
+                    <button
+                      onClick={async () => {
+                        if (!confirm(`Remover o redirecionamento de "${item.oldSlug}"?`)) return;
+                        try {
+                          await deleteRedirect(item.oldSlug);
+                          setRedirectsList(prev => prev.filter(r => r.oldSlug !== item.oldSlug));
+                        } catch {
+                          alert('Erro ao remover redirecionamento.');
+                        }
+                      }}
+                      className="text-red-600 hover:bg-red-50 px-3 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 self-start sm:self-center cursor-pointer"
+                    >
+                      <Trash2 size={15} /> Remover
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       )}

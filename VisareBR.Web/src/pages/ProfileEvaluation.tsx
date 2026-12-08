@@ -1,6 +1,8 @@
-import { useState, useRef } from 'react';
+import { useState, useRef, useEffect } from 'react';
 import { Link } from 'react-router-dom';
 import { useSettings } from '../context/SettingsContext';
+import { submitProfileEvaluationLead } from '../api/blogService';
+import { getAttribution, trackGenerateLead } from '../utils/attribution';
 
 type OptionTuple = [string, string];
 
@@ -1254,6 +1256,7 @@ export default function ProfileEvaluation() {
   const [step, setStep] = useState<number>(-1); // -1 = intro, >=0 = step index, 999 = result
   const [errorMsg, setErrorMsg] = useState<string>('');
   const panelRef = useRef<HTMLElement | null>(null);
+  const submittedProtocolsRef = useRef<Set<string>>(new Set());
 
   const visibleSteps = STEPS.filter((s) => !s.show || s.show(answers));
 
@@ -1366,6 +1369,42 @@ export default function ProfileEvaluation() {
   };
 
   const result = step === 999 ? computeResult(answers, waNumber) : null;
+
+  useEffect(() => {
+    if (!result) return;
+    if (submittedProtocolsRef.current.has(result.proto)) return;
+    submittedProtocolsRef.current.add(result.proto);
+
+    const attribution = getAttribution();
+    const objectiveLabel = OBJ.find((o) => o[0] === answers.obj)?.[1] || String(answers.obj || '');
+
+    trackGenerateLead({
+      utmSource: attribution.utmSource,
+      utmMedium: attribution.utmMedium,
+      utmCampaign: attribution.utmCampaign,
+      originPage: attribution.originPage,
+      recommendedVisa: result.vis,
+      protocol: result.proto,
+    });
+
+    submitProfileEvaluationLead({
+      protocol: result.proto,
+      applicantName: String(answers.nome || 'Visitante'),
+      whatsapp: String(answers.whats || ''),
+      objective: objectiveLabel,
+      recommendedVisa: result.vis,
+      estimatedApprovalPercent: result.pc.main,
+      levelLabel: result.LV[result.lv][0],
+      utmSource: attribution.utmSource || undefined,
+      utmMedium: attribution.utmMedium || undefined,
+      utmCampaign: attribution.utmCampaign || undefined,
+      referrer: attribution.referrer || undefined,
+      landingPage: attribution.landingPage || undefined,
+      originPage: attribution.originPage || undefined,
+    }).catch((err) => {
+      console.error('Error recording profile evaluation lead:', err);
+    });
+  }, [result, answers]);
 
   return (
     <div className="min-h-screen bg-[#f3f5f9] text-[#14213a] pb-16">
