@@ -52,6 +52,7 @@ VisareBR/
 │   └── Migrations/         # Histórico de migrações do EF Core
 ├── VisareBR.Api/           # Camada de Apresentação Backend (Web API)
 │   ├── Controllers/        # Endpoints REST (Blog, DS-160, Pricing, Services, etc.)
+│   ├── Observability/      # OpenTelemetry (VisareBRTelemetry, OpenTelemetryExtensions, MemoryPressureMonitorService)
 │   ├── Services/           # Serviços de infraestrutura e cache
 │   └── Program.cs          # Setup da API, Identity, CORS, Npgsql e Middleware
 ├── VisareBR.Web/           # Frontend Single Page Application (SPA)
@@ -129,6 +130,11 @@ VisareBR/
 - Todas as listagens que consomem respostas da API devem validar `Array.isArray(res?.data)` antes de invocar métodos de array (`.filter()`, `.map()`, `.slice()`), evitando falhas de tela branca (`TypeError: .filter is not a function`) durante *cold starts* ou oscilações de rede.
 - O componente `ErrorBoundary.tsx` envolve o `<Outlet />` principal em `MainLayout.tsx` e sub-blocos dinâmicos em `BlogPost.tsx` para isolar eventuais erros de renderização.
 
+### 4.9. Observabilidade com OpenTelemetry e Limites de Memória (Render 512 MB)
+- Toda a telemetria do backend é centralizada em `VisareBR.Api/Observability/` (`VisareBRTelemetry`, `OpenTelemetryExtensions`, `MemoryPressureMonitorService`) exportando **Traces, Métricas e Logs** via OTLP (compatível com **Grafana Cloud** em produção via variáveis `OTEL_*` e **Aspire Dashboard** localmente).
+- O container (`Dockerfile`) opera com ajuste explícito de GC para 512 MB (`DOTNET_GCServer=0`, `DOTNET_GCHeapHardLimit=0x15000000`, `DOTNET_GCConserveMemory=7`), enquanto o `MemoryPressureMonitorService` emite alertas pré-OOM (`Warning` em 75%, `Error` em 88%) e métricas de Working Set / GC Heap.
+- Endpoints de saúde disponíveis em `/health` (PostgreSQL + memória) e `/health/live`.
+
 ---
 
 ## 5. Convenções e Boas Práticas para Desenvolvimento
@@ -146,6 +152,13 @@ Ao propor ou implementar novos códigos no projeto, siga rigorosamente as seguin
 4. **Migrações do Banco de Dados**:
    - Ao alterar entidades no `VisareBR.Core`, gere a migration especificando o assembly da API:
      `dotnet ef migrations add <NomeDaMigration> --project VisareBR.Core --startup-project VisareBR.Api`
+5. **Observabilidade Obrigatória em Toda Nova Implementação**:
+   - **Toda nova funcionalidade, endpoint crítico, serviço em background, operação de cache, integração externa ou processamento pesado (arquivos/imagens/queries)** deve nascer instrumentada via `VisareBRTelemetry` (`VisareBR.Api/Observability/VisareBRTelemetry.cs`).
+   - **Traces (`ActivitySource`)**: crie spans para fluxos compostos, jobs ou gargalos de I/O/CPU relevantes, registrando apenas tags seguras de baixa cardinalidade (ex.: `slug`, `route_type`, `cache.hit`, `bytes`).
+   - **Métricas (`Meter`)**: registre contadores e histogramas (latência, tamanho de payload, hits/misses de cache, falhas) mantendo cardinalidade controlada para respeitar cotas de séries ativas (ex.: Grafana Cloud).
+   - **Logs Estruturados**: use `ILogger<T>` com parâmetros nomeados (nunca interpolação de string), aproveitando a correlação automática com `TraceId` e `SpanId`.
+   - **Privacidade & Orçamento de 512 MB**: nunca registre PII (dados do DS-160, CPF, número de passaporte, e-mail, tokens) nem payloads Base64 em tags de spans ou logs; mantenha atenção ao consumo de memória (limitar caches, evitar `ToListAsync()` irrestrito com blobs/Base64 e filtrar rotas de ruído/assets no tracing).
+   - **Testes**: adicione ou atualize testes em `VisareBR.Tests/ObservabilityTests.cs` sempre que novas regras de filtro, métricas críticas ou thresholds forem introduzidos.
 
 ### Para o Frontend (React / TypeScript):
 1. **Tipagem Estrita**:
@@ -175,4 +188,8 @@ Ao propor ou implementar novos códigos no projeto, siga rigorosamente as seguin
 - **Executar Testes**:
   ```bash
   dotnet test
+  ```
+- **Subir Dashboard de Observabilidade Local (Aspire Dashboard standalone)**:
+  ```bash
+  npx -y @microsoft/aspire-cli dashboard run --allow-anonymous
   ```

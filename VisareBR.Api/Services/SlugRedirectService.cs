@@ -6,10 +6,14 @@ using VisareBR.Core.Data;
 
 namespace VisareBR.Api.Services;
 
+public readonly record struct SlugRedirectEntry(string OldSlug, string NewSlug);
+
 public interface ISlugRedirectService
 {
     bool TryGetTargetSlug(string oldSlug, out string newSlug);
     Task RegisterRedirectAsync(string oldSlug, string newSlug);
+    Task<bool> RemoveRedirectAsync(string oldSlug);
+    IReadOnlyCollection<SlugRedirectEntry> GetAllRedirects();
     Task InitializeAsync(IServiceProvider services);
 }
 
@@ -19,14 +23,39 @@ public class SlugRedirectService : ISlugRedirectService
     private readonly ILogger<SlugRedirectService> _logger;
     private readonly ConcurrentDictionary<string, string> _redirects = new(StringComparer.OrdinalIgnoreCase);
 
+    private static readonly (string OldSlug, string NewSlug)[] DefaultRedirects =
+    [
+        (
+            "visto-americano-negado-214b-o-que-significa-e-como-reverter",
+            "visto-americano-negado-214b-o-que-significa-e-como-pedir-de-novo"
+        ),
+        (
+            "quanto-custa-para-tirar-o-visto-de-turista-para-os-estados-unidos",
+            "valor-do-visto-americano-quanto-custa-e-como-pagar"
+        ),
+        (
+            "como-tirar-visto-americano-de-turismo",
+            "o-processo-completo-para-tirar-o-visto-americano-de-turismo-guia-ultra-detalhado"
+        ),
+        (
+            "visto-americano-de-turismo-o-guia-estrategico",
+            "o-processo-completo-para-tirar-o-visto-americano-de-turismo-guia-ultra-detalhado"
+        ),
+        (
+            "renovacao-de-visto-americano-preciso-fazer-entrevista",
+            "renovacao-do-visto-americano-em-2026-passo-a-passo-e-mudancas"
+        )
+    ];
+
     public SlugRedirectService(IServiceScopeFactory scopeFactory, ILogger<SlugRedirectService> logger)
     {
         _scopeFactory = scopeFactory;
         _logger = logger;
 
-        // Pre-seed the 214(b) article 301 redirect in memory immediately
-        _redirects["visto-americano-negado-214b-o-que-significa-e-como-reverter"] =
-            "visto-americano-negado-214b-o-que-significa-e-como-pedir-de-novo";
+        foreach (var (oldSlug, newSlug) in DefaultRedirects)
+        {
+            _redirects[oldSlug] = newSlug;
+        }
     }
 
     public bool TryGetTargetSlug(string oldSlug, out string newSlug)
@@ -58,6 +87,40 @@ public class SlugRedirectService : ISlugRedirectService
         return false;
     }
 
+    public IReadOnlyCollection<SlugRedirectEntry> GetAllRedirects() =>
+        _redirects
+            .OrderBy(kvp => kvp.Key, StringComparer.OrdinalIgnoreCase)
+            .Select(kvp => new SlugRedirectEntry(kvp.Key, kvp.Value))
+            .ToArray();
+
+    public async Task<bool> RemoveRedirectAsync(string oldSlug)
+    {
+        if (string.IsNullOrWhiteSpace(oldSlug)) return false;
+
+        string normalized = oldSlug.Trim().ToLowerInvariant();
+        bool removed = _redirects.TryRemove(normalized, out _);
+
+        try
+        {
+            using var scope = _scopeFactory.CreateScope();
+            var context = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+            if (context.Database.IsRelational())
+            {
+                int affected = await context.Database.ExecuteSqlRawAsync(
+                    @"DELETE FROM ""ArticleSlugRedirects"" WHERE ""OldSlug"" = {0}",
+                    normalized
+                );
+                removed = removed || affected > 0;
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Could not delete redirect {OldSlug} from database.", normalized);
+        }
+
+        return removed;
+    }
+
     public async Task InitializeAsync(IServiceProvider services)
     {
         try
@@ -73,12 +136,11 @@ public class SlugRedirectService : ISlugRedirectService
                 );
             ");
 
-            // Ensure the initial 214(b) redirect is persisted in PostgreSQL
-            await UpsertRedirectInDbAsync(
-                context,
-                "visto-americano-negado-214b-o-que-significa-e-como-reverter",
-                "visto-americano-negado-214b-o-que-significa-e-como-pedir-de-novo"
-            );
+            // Ensure default redirects are persisted in PostgreSQL
+            foreach (var (oldSlug, newSlug) in DefaultRedirects)
+            {
+                await UpsertRedirectInDbAsync(context, oldSlug, newSlug);
+            }
 
             // Load all stored redirects from PostgreSQL into memory
             using var command = context.Database.GetDbConnection().CreateCommand();

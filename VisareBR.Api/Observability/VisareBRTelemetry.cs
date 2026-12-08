@@ -50,6 +50,21 @@ public static class VisareBRTelemetry
         unit: "{event}",
         description: "Anonymous DS-160 workflow events without PII.");
 
+    public static readonly Counter<long> SeoRedirects = Meter.CreateCounter<long>(
+        "visarebr.seo.redirects",
+        unit: "{redirect}",
+        description: "Server-side 301 SEO redirects served by the API.");
+
+    public static readonly Counter<long> AdminActions = Meter.CreateCounter<long>(
+        "visarebr.admin.actions",
+        unit: "{action}",
+        description: "Authenticated admin CMS actions (drafts, publishes, redirects).");
+
+    public static readonly Counter<long> ProfileEvaluationLeads = Meter.CreateCounter<long>(
+        "visarebr.profile_evaluation.leads",
+        unit: "{lead}",
+        description: "Profile evaluation leads submitted, grouped by normalized UTM source bucket.");
+
     static VisareBRTelemetry()
     {
         Meter.CreateObservableGauge(
@@ -112,5 +127,35 @@ public static class VisareBRTelemetry
     public static void RecordDs160Event(string action)
     {
         Ds160Events.Add(1, new TagList { { "action", action } });
+    }
+
+    public static void RecordSeoRedirect(string kind)
+    {
+        SeoRedirects.Add(1, new TagList { { "kind", kind } });
+    }
+
+    public static void RecordAdminAction(string action)
+    {
+        AdminActions.Add(1, new TagList { { "action", action } });
+    }
+
+    public static void RecordProfileEvaluationLead(string? utmSource)
+    {
+        string bucket = NormalizeUtmBucket(utmSource);
+        ProfileEvaluationLeads.Add(1, new TagList { { "utm_bucket", bucket } });
+    }
+
+    public static string NormalizeUtmBucket(string? utmSource)
+    {
+        if (string.IsNullOrWhiteSpace(utmSource)) return "direct";
+
+        string lower = utmSource.Trim().ToLowerInvariant();
+        if (lower.Contains("youtube")) return "youtube";
+        if (lower.Contains("instagram")) return "instagram";
+        if (lower.Contains("tiktok")) return "tiktok";
+        if (lower.Contains("google")) return "google";
+        if (lower.Contains("facebook") || lower.Contains("meta")) return "facebook";
+        if (lower.Contains("whatsapp")) return "whatsapp";
+        return "other";
     }
 }

@@ -30,6 +30,7 @@ public class ApplicationDbContext : IdentityDbContext<ApplicationUser>
     public DbSet<StandaloneService> StandaloneServices { get; set; }
     public DbSet<CarouselItem> CarouselItems { get; set; }
     public DbSet<FaqItem> Faqs { get; set; }
+    public DbSet<ProfileEvaluationLead> ProfileEvaluationLeads { get; set; }
 
     protected override void OnModelCreating(ModelBuilder builder)
     {
@@ -44,6 +45,10 @@ public class ApplicationDbContext : IdentityDbContext<ApplicationUser>
         builder.Entity<Article>()
             .HasIndex(a => a.Slug)
             .IsUnique();
+
+        builder.Entity<Article>()
+            .Property(a => a.IsPublished)
+            .HasDefaultValue(true);
 
         var stringListConverter = new ValueConverter<List<string>, string>(
             v => JsonSerializer.Serialize(v, (JsonSerializerOptions)null!),

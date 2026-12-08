@@ -1,11 +1,12 @@
 import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { login, setAuthToken } from '../api/authService';
+import { login, setAuthSession } from '../api/authService';
 import { ShieldAlert } from 'lucide-react';
 
 export default function Login() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [rememberMe, setRememberMe] = useState(true);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   const navigate = useNavigate();
@@ -17,7 +18,7 @@ export default function Login() {
 
     try {
       const res = await login({ email, password });
-      setAuthToken(res.data.accessToken);
+      setAuthSession(res.data.accessToken, res.data.refreshToken, rememberMe);
       navigate('/admin');
     } catch (err) {
       setError('Credenciais inválidas. Verifique seu email e senha.');
@@ -59,6 +60,15 @@ export default function Login() {
               />
             </div>
           </div>
+          <label className="flex items-center gap-2 text-sm text-primary cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={rememberMe}
+              onChange={(e) => setRememberMe(e.target.checked)}
+              className="w-4 h-4 accent-accent-gold rounded"
+            />
+            Manter conectado por 30 dias
+          </label>
 
           <div>
             <button
